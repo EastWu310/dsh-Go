@@ -50,6 +50,17 @@ class _MemoryCarrier extends DshCarrier {
   Future<void> close() async {}
 }
 
+class _FilteredCarrier extends _MemoryCarrier implements SessionListCarrier {
+  final pending = <(SessionArchiveFilter, Completer<RpcResult>)>[];
+
+  @override
+  Future<RpcResult> callSessionList(SessionArchiveFilter archivedFilter) {
+    final request = Completer<RpcResult>();
+    pending.add((archivedFilter, request));
+    return request.future;
+  }
+}
+
 class _MemoryLink implements DshMuxLink {
   _MemoryLink(this.carrier);
 
@@ -101,6 +112,60 @@ class _MemoryLink implements DshMuxLink {
 const fastMux = MuxOptions(readyTimeout: Duration(seconds: 2), retryCaps: [Duration(milliseconds: 10)]);
 
 void main() {
+  test('four overlapping full lists share one call, then a later read sees changes', () async {
+    final carrier = _MemoryCarrier();
+    final client = await DshClient.connectCarrier(carrier, muxOptions: fastMux);
+    addTearDown(client.close);
+    carrier.handlers['session/list'] = (_) => RpcOk({
+      'items': [
+        {'sessionId': 's${carrier.calls.length}'},
+      ],
+    });
+    final lists = await Future.wait(List.generate(4, (_) => client.listSessions()));
+    expect(carrier.calls, hasLength(1));
+    expect(lists.map((list) => list.single.sessionId), everyElement('s1'));
+    expect(lists[0], isNot(same(lists[1])));
+    expect((await client.listSessions()).single.sessionId, 's2');
+  });
+
+  test('list failures reach every waiter and do not poison a retry', () async {
+    final carrier = _MemoryCarrier();
+    final client = await DshClient.connectCarrier(carrier, muxOptions: fastMux);
+    addTearDown(client.close);
+    final first = client.listSessions();
+    final second = client.listSessions();
+    await Future.wait([
+      for (final read in [first, second]) expectLater(read, throwsA(isA<DshRemoteException>())),
+    ]);
+    expect(carrier.calls, hasLength(1));
+    carrier.handlers['session/list'] = (_) => const RpcOk({'items': []});
+    expect(await client.listSessions(), isEmpty);
+    expect(carrier.calls, hasLength(2));
+  });
+
+  test('list sharing respects archive filters and connection generations', () async {
+    final carrier = _FilteredCarrier();
+    final client = await DshClient.connectCarrier(carrier, muxOptions: fastMux);
+    addTearDown(client.close);
+    const active = SessionArchiveFilter.active;
+    const archived = SessionArchiveFilter.archived;
+    final before = client.listSessionsFor(active);
+    final other = client.listSessionsFor(archived);
+    expect(carrier.pending.map((p) => p.$1), [active, archived]);
+    carrier.pending[1].$2.complete(const RpcOk({'items': []}));
+    await other;
+    carrier.links.single.lose();
+    await _eventually(() => client.mux.generation?.number == 2);
+    final after = client.listSessionsFor(active);
+    expect(carrier.pending, hasLength(3));
+    carrier.pending.first.$2.complete(const RpcOk({'items': []}));
+    await before;
+    final joined = client.listSessionsFor(active);
+    expect(carrier.pending, hasLength(3));
+    carrier.pending.last.$2.complete(const RpcOk({'items': []}));
+    await Future.wait([after, joined]);
+  });
+
   test('DshClient.withCarrier runs the same API over a custom carrier', () async {
     final carrier = _MemoryCarrier();
     carrier.handlers['session/list'] = (args) {

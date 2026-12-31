@@ -341,17 +341,37 @@ class DshClient {
 
   /// `session/list`: every stored session, newest first, *including archived
   /// and subagent sessions*. Filter archived ones with [watchWorkspaces].
-  Future<List<SessionSummary>> listSessions() async {
-    final read = tryBackgroundListRead(BackgroundListKind.sessions);
-    if (read != null) return (await read) as List<SessionSummary>;
-    return _sessionRows(await rpc.call('session/list', {'_request': <String, Object?>{}}));
-  }
+  Future<List<SessionSummary>> listSessions() => _listSessions(null);
 
   /// Prefer one side of the archive registry. Older Hosts and HTTP carriers
   /// still return the full list; callers keep filtering with [watchWorkspaces].
-  Future<List<SessionSummary>> listSessionsFor(SessionArchiveFilter archivedFilter) async {
+  Future<List<SessionSummary>> listSessionsFor(SessionArchiveFilter archivedFilter) =>
+      _listSessions(carrier is SessionListCarrier ? archivedFilter : null);
+
+  // An old link's late reply can only retire its own read.
+  final _pendingLists = <(MuxGeneration, SessionArchiveFilter?), Future<List<SessionSummary>>>{};
+
+  Future<List<SessionSummary>> _listSessions(SessionArchiveFilter? filter) async {
+    final generation = mux.generation;
+    if (generation == null) return _readSessions(filter);
+    final key = (generation, filter);
+    final pending = _pendingLists.putIfAbsent(
+      key,
+      () => _readSessions(filter).whenComplete(() {
+        _pendingLists.remove(key);
+      }),
+    );
+    // Callers can sort their own copy without rearranging another view.
+    return (await pending).toList(growable: false);
+  }
+
+  Future<List<SessionSummary>> _readSessions(SessionArchiveFilter? archivedFilter) async {
     final transport = carrier;
-    if (transport is! SessionListCarrier) return listSessions();
+    if (archivedFilter == null || transport is! SessionListCarrier) {
+      final read = tryBackgroundListRead(BackgroundListKind.sessions);
+      if (read != null) return (await read) as List<SessionSummary>;
+      return _sessionRows(await rpc.call('session/list', {'_request': <String, Object?>{}}));
+    }
     return switch (await transport.callSessionList(archivedFilter)) {
       RpcOk(:final value) => _sessionRows(value),
       RpcError(:final error) => throw error,
