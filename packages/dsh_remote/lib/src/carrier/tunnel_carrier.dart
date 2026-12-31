@@ -917,14 +917,17 @@ class _TunnelLink implements DshMuxLink {
           chunks != (bytes + remoteTransferChunkBytes - 1) ~/ remoteTransferChunkBytes) {
         throw const DshProtocolException('Invalid remote stream transfer descriptor');
       }
-      final watch = Stopwatch()..start();
       final out = BytesBuilder(copy: false);
       for (var index = 0; index < chunks!; index++) {
         if (_closed || !_streams.contains(streamId)) throw const DshClosedException('Stream cancelled');
-        final remainingTime = _carrier.callTimeout - watch.elapsed;
-        if (remainingTime <= Duration.zero) throw const DshProtocolException('Remote stream transfer timed out');
+        // Budget each read separately. A large snapshot can take longer than
+        // a single RPC while the Host keeps delivering chunks.
         final chunk = asMapOrEmpty(
-          await _rpc.call('harness.remote.transfer.read', {'transferId': id, 'index': index}, timeout: remainingTime),
+          await _rpc.call(
+            'harness.remote.transfer.read',
+            {'transferId': id, 'index': index},
+            timeout: _carrier.callTimeout,
+          ),
         );
         final text = asString(chunk['data']);
         if (chunk['transferId'] != id || chunk['index'] != index || text == null) {
