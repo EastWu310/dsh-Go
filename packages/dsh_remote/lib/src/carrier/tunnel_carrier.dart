@@ -124,11 +124,14 @@ class RemoteTunnelCarrier extends DshCarrier
     required this.hostId,
     required RemoteSessionOpener open,
     this.callTimeout = const Duration(seconds: 65),
-    this.streamControlTimeout = const Duration(seconds: 15),
+    Duration? streamControlTimeout,
     this.healthInterval = const Duration(seconds: 25),
     this.healthTimeout = const Duration(seconds: 10),
     DshTracer? tracer,
-  }) : _open = open,
+  }) : streamControlTimeout = streamControlTimeout ?? _defaultControlTimeout,
+       _followOpenTimeout =
+           streamControlTimeout ?? (callTimeout > _defaultControlTimeout ? callTimeout : _defaultControlTimeout),
+       _open = open,
        _tracer = tracer;
 
   final String hostId;
@@ -137,7 +140,12 @@ class RemoteTunnelCarrier extends DshCarrier
   /// Ordinary unary deadline. Speech recognition has its own budget.
   @override
   final Duration callTimeout;
+  static const _defaultControlTimeout = Duration(seconds: 15);
   final Duration streamControlTimeout;
+
+  // Hosts can prepare history before acknowledging session/follow. Give that
+  // open the ordinary RPC budget unless the caller set an explicit deadline.
+  final Duration _followOpenTimeout;
 
   /// `harness.transport.describe` health probe cadence and deadline. The
   /// periodic probe is skipped while the Host keeps sending: a busy channel is
@@ -999,7 +1007,7 @@ class _TunnelLink implements DshMuxLink {
           'endpoint': endpoint,
           'payload': payload,
           if (_session.supportsStreamTransfer) 'transferFrames': true,
-        }, timeout: _carrier.streamControlTimeout)
+        }, timeout: endpoint == 'session/follow' ? _carrier._followOpenTimeout : _carrier.streamControlTimeout)
         .then(
           (_) {},
           onError: (Object error) {
