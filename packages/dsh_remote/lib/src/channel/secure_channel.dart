@@ -89,6 +89,7 @@ class SecureChannel {
   final SecureHandshakeTransport _transport;
   final NoiseIkSession _noise;
   final SecureMessageCodec _incoming = SecureMessageCodec();
+  final Stopwatch _sinceInbound = Stopwatch()..start();
   final SecureMessageCodec _outgoing = SecureMessageCodec();
   Completer<void>? _handshakeDone;
   void Function(Uint8List message)? _onMessage;
@@ -109,6 +110,9 @@ class SecureChannel {
   RemoteConnectionInfo get info => _transport.info;
 
   bool get isClosed => _closed;
+
+  /// Time since the last authenticated message or valid fragment.
+  Duration get sinceInbound => _sinceInbound.elapsed;
 
   SecureChannelClosed? get closedReason => _closedReason;
 
@@ -182,6 +186,8 @@ class SecureChannel {
         throw const ProtocolError('Relay counter is duplicated or out of order.');
       }
       final message = _incoming.decode(_noise.decrypt(ciphertext));
+      // A large reply can span a health probe even when fragments keep arriving.
+      _sinceInbound.reset();
       if (message == null) return;
       final handler = _onMessage;
       if (handler == null) {
